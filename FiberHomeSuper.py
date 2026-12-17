@@ -282,7 +282,9 @@ class Fh8080Session:
     def get_json(self, path):
         st, data = self.get(path)
         try:
-            return st, json.loads(data.decode("utf-8", "replace"))
+            # 固件在 /mnt 下出现残留目录时，会把 imagefileupdate_usbdev 用裸换行拼接，
+            # 严格 JSON 解析会报 Invalid control character，这里放宽控制字符检查。
+            return st, json.loads(data.decode("utf-8", "replace"), strict=False)
         except Exception:
             return st, None
 
@@ -314,28 +316,33 @@ class Fh8080Session:
 
 # ─────────────────────────── 备份 / 下载 / 解码 ───────────────────────────
 
-def archive_existing_backup(ip, user, password, usb_name):
-    """若 U 盘已有同名备份文件，先通过 FTP 改名（固件遇到同名文件会 fileexit=1 而不备份）。"""
-    remote_dir = "/%s/e8_Config_Backup" % usb_name
-    remote = remote_dir + "/ctce8_HG2xxG.cfg"
+def _ftp_connect(ip, user, password, timeout=10):
     ftp = ftplib.FTP()
+    ftp.connect(ip, 21, timeout=timeout)
+    ftp.login(user, password)
+    return ftp
+
+
+def _ftp_basenames(ftp, path):
+    """列目录只取文件名；目录不存在/无权限时返回 []。"""
     try:
-        ftp.connect(ip, 21, timeout=10)
-        ftp.login(user, password)
-        try:
-            names = ftp.nlst(remote_dir)
-        except ftplib.error_perm:
-            return  # 备份目录尚不存在：首次运行
-        base_names = set(os.path.basename(n) for n in names)
-        if "ctce8_HG2xxG.cfg" not in base_names:
-            return
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        new_base = "ctce8_HG2xxG.cfg.bak_" + stamp
-        n = 1
-        while new_base in base_names:
-            n += 1
-            new_base = "ctce8_HG2xxG.cfg.bak_%s_%d" % (stamp, n)
-        ftp.rename(remote, remote_dir + "/" + new_base)
+        names = ftp.nlst(path)
+    except ftplib.error_perm:
+        return []
+    out = []
+    for n in names:
+        base = os.path.basename(str(n).rstrip("/"))
+        if base and base not in (".", ".."):
+            out.append(base)
+    return out
+
+
+def ftp_backup_exists(ip, user, password, usb_name):
+    """U 盘上是否存在可下载的旧备份。"""
+    ftp = _ftp_connect(ip, user, password)
+    try:
+        names = _ftp_basenames(ftp, "/%s/e8_Config_Backup" % usb_name)
+        return "ctce8_HG2xxG.cfg" in names
     finally:
         try:
             ftp.close()
@@ -343,19 +350,84 @@ def archive_existing_backup(ip, user, password, usb_name):
             pass
 
 
-def trigger_usb_backup(session, ip, user, password):
-    """调隐藏的 imagefileupdate.cgi 把配置备份到光猫 U 盘；返回 U 盘设备名。"""
+def usbdev_candidates(info):
+    """imagefileupdate_usbdev 正常是 "usb1_0"；有残留目录时固件会把多个
+    目录用裸换行拼在一起（如 "e8_Config_Backup\nusb1_0"），导致 JSON 非法。"""
+    raw = (info or {}).get("imagefileupdate_usbdev", "") or ""
+    return [x.strip() for x in re.split(r"[\r\n]+", raw) if x.strip()]
+
+
+def pick_usb_name(candidates):
+    for name in candidates:
+        if name.lower().startswith("usb"):
+            return name
+    return candidates[0] if candidates else ""
+
+
+def delete_stale_backups(ip, user, password, usb_name, extra_dirs):
+    """删除 /mnt 下被误识别为 USB 的冗余备份目录，以及 U 盘里的旧备份文件。"""
+    ftp = _ftp_connect(ip, user, password)
+    try:
+        # 1) 光猫 /mnt 顶层的残留目录（FTP 根就是 /mnt）
+        for d in extra_dirs:
+            if not d or d == usb_name or "/" in d or d in (".", ".."):
+                continue
+            for name in _ftp_basenames(ftp, "/" + d):
+                try:
+                    ftp.delete("/%s/%s" % (d, name))
+                except ftplib.error_perm:
+                    pass
+            try:
+                ftp.rmd("/" + d)
+            except ftplib.error_perm:
+                pass
+        # 2) U 盘里的旧备份（含以前改名留下的 .bak_*）
+        bdir = "/%s/e8_Config_Backup" % usb_name
+        for name in _ftp_basenames(ftp, bdir):
+            if name.startswith("ctce8_HG2xxG.cfg"):
+                try:
+                    ftp.delete(bdir + "/" + name)
+                except ftplib.error_perm:
+                    pass
+        try:
+            ftp.rmd(bdir)          # 空目录顺手删掉；非空/不允许就忽略
+        except ftplib.error_perm:
+            pass
+    finally:
+        try:
+            ftp.close()
+        except Exception:
+            pass
+
+
+def read_backup_state(session):
     st, state = session.get_json("/cgi-bin/imagefileupdate.cgi")
-    if not isinstance(state, dict) or "IMAGEFILEUPDATE" not in state:
+    if not isinstance(state, dict) or not isinstance(state.get("IMAGEFILEUPDATE"), dict):
         raise RuntimeError("读取 imagefileupdate.cgi 状态失败")
-    info = state["IMAGEFILEUPDATE"]
-    usb_name = info.get("imagefileupdate_usbdev", "")     # 实测 "usb1_0"
+    return state["IMAGEFILEUPDATE"]
+
+
+def _wait_backup_success(session):
+    # 紧接着 GET 一次：成功时 imagefileupdate_sucess == "1"（再读会清空）
+    st, after = session.get_json("/cgi-bin/imagefileupdate.cgi")
+    if (after or {}).get("IMAGEFILEUPDATE", {}).get("imagefileupdate_sucess") == "1":
+        return True
+    # 有的固件可能稍慢；短暂重试几次
+    for _ in range(10):
+        time.sleep(0.3)
+        st, after = session.get_json("/cgi-bin/imagefileupdate.cgi")
+        if (after or {}).get("IMAGEFILEUPDATE", {}).get("imagefileupdate_sucess") == "1":
+            return True
+    return False
+
+
+def trigger_usb_backup(session, ip, user, password, usb_name=None):
+    """调隐藏的 imagefileupdate.cgi 把配置备份到光猫 U 盘；返回 U 盘设备名。"""
+    info = read_backup_state(session)
+    candidates = usbdev_candidates(info)
+    usb_name = usb_name or pick_usb_name(candidates)
     if not usb_name:
         raise RuntimeError("U 盘未挂载或未被识别（imagefileupdate_usbdev 为空）")
-
-    # 固件若发现 U 盘已有同名 ctce8_HG2xxG.cfg 会返回 fileexit=1 且不覆盖；
-    # 先把旧文件改名，保证这次拿到的是最新配置（仍保留旧备份，不删除）。
-    archive_existing_backup(ip, user, password, usb_name)
 
     # FiberHome addsessionkey(): sessionkey = G_session + 4 位补零的 params 长度
     params = urllib.parse.urlencode({"localdev": usb_name})
@@ -367,17 +439,8 @@ def trigger_usb_backup(session, ip, user, password):
     if st != 200 or (b'"success": true' not in data and b'"success":true' not in data):
         raise RuntimeError("触发备份失败: HTTP %s %r" % (st, data[:120]))
 
-    # 紧接着 GET 一次：成功时 imagefileupdate_sucess == "1"（再读会清空）
-    st, after = session.get_json("/cgi-bin/imagefileupdate.cgi")
-    if (after or {}).get("IMAGEFILEUPDATE", {}).get("imagefileupdate_sucess") != "1":
-        # 有的固件可能稍慢；短暂重试几次
-        for _ in range(10):
-            time.sleep(0.3)
-            st, after = session.get_json("/cgi-bin/imagefileupdate.cgi")
-            if (after or {}).get("IMAGEFILEUPDATE", {}).get("imagefileupdate_sucess") == "1":
-                break
-        else:
-            raise RuntimeError("备份未成功（U 盘空间、只读或已有同名文件？）")
+    if not _wait_backup_success(session):
+        raise RuntimeError("备份未成功（U 盘空间、只读或已有同名文件？）")
     return usb_name
 
 
@@ -565,6 +628,23 @@ def ask_password():
     return read_secret()
 
 
+def ask_reuse_old_backup():
+    print(BANNER)
+    print("XP! 发现旧的备份文件，要直接下载嘛？")
+    print(BANNER)
+    print("1. 直接下载该备份")
+    print("2. 删除并重新备份")
+    print(BANNER)
+    while True:
+        try:
+            choice = read_line().strip()
+        except EOFError:
+            raise SystemExit(0)
+        if choice in ("1", "2"):
+            return choice
+        print("请输入 1 或 2：")
+
+
 def main():
     print(BANNER)
     print("FiberHomeSuper for HG6201T")
@@ -618,7 +698,39 @@ def main():
         break
 
     try:
-        usb_name = status_step("正在提取备份文件", lambda: trigger_usb_backup(session, ip, "useradmin", useradmin_pwd))
+        def inspect_backup_state():
+            info = read_backup_state(session)
+            candidates = usbdev_candidates(info)
+            if not candidates:
+                raise RuntimeError("U 盘未挂载或未被识别（imagefileupdate_usbdev 为空）")
+            return info, candidates
+
+        info, candidates = status_step("正在检查U盘状态", inspect_backup_state)
+        usb_name = pick_usb_name(candidates)
+        extra_dirs = [c for c in candidates if c != usb_name]
+
+        try:
+            has_old_backup = ftp_backup_exists(ip, "useradmin", useradmin_pwd, usb_name)
+        except Exception:
+            has_old_backup = False
+
+        if extra_dirs or has_old_backup:
+            # 发现残留目录 / 旧备份：问用户是直接下载旧的，还是删掉重新备份
+            choice = ask_reuse_old_backup()
+            if choice == "1" and has_old_backup:
+                pass  # 直接用 U 盘里现有的旧备份，下面照常下载/解析/核验
+            else:
+                if choice == "1":
+                    print("U 盘上没有可直接下载的旧备份，将重新备份")
+                status_step("正在删除冗余备份", lambda: delete_stale_backups(
+                    ip, "useradmin", useradmin_pwd, usb_name, extra_dirs))
+                info, candidates = status_step("正在重新检查U盘状态", inspect_backup_state)
+                usb_name = pick_usb_name(candidates) or usb_name
+                status_step("正在重新备份配置", lambda: trigger_usb_backup(
+                    session, ip, "useradmin", useradmin_pwd, usb_name))
+        else:
+            status_step("正在提取备份文件", lambda: trigger_usb_backup(
+                session, ip, "useradmin", useradmin_pwd, usb_name))
 
         def save_local():
             data = download_backup(ip, "useradmin", useradmin_pwd, usb_name)

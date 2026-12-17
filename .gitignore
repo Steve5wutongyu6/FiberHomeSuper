@@ -1,0 +1,9 @@
+# 敏感运行产物：光猫配置备份（含明文口令），不要提交
+backup/
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
